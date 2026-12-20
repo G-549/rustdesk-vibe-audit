@@ -1,0 +1,65 @@
+# 朋友之间互相验证透明日志用的独立 compose
+# 跑在朋友自己的机器上：只读拉对方 audit 的树头（REMOTE_LOG_URL），验证签名与
+# 追加一致性，签名见证声明并保存；verifier 再把日志里的 ID_BINDING 与 QQ 里
+# 核对过的期望公钥比对。不碰对方私钥，不跑 hbbs/hbbr/api。
+#
+# 用法：cp witness.env.example witness.env（填 REMOTE_LOG_URL 等）
+#       docker compose -f witness-compose.yaml --env-file witness.env up -d
+
+name: rd-witness
+
+x-restart: &restart unless-stopped
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  witness-net:
+    name: ${WITNESS_NET:-rd-witness-net}
+
+volumes:
+  witness-state:
+  witness-verify:
+
+services:
+  # 拉对方树头、验签、验证一致性、签见证声明
+  witness:
+    image: ${RD_WITNESS_IMAGE:-d549/rd-witness:0.1.6@sha256:538f1180f9219ee9abc18f98e7592e5b42986faa96986ce52b500688e0cb014b}
+    container_name: rd-friend-witness
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      REMOTE_LOG_URL: ${REMOTE_LOG_URL:?REMOTE_LOG_URL is required}
+      REMOTE_LOG_PUBKEY: ${REMOTE_LOG_PUBKEY:-}
+      WITNESS_KEY_FILE: /data/witness.key
+      STATE_DIR: /data
+      STATEMENTS_DIR: /data/statements
+      WITNESS_INTERVAL: ${WITNESS_INTERVAL:-10m}
+    volumes:
+      - witness-state:/data
+    logging: *logging
+    networks: [witness-net]
+
+  # 核对：日志里的 ID_BINDING 与 QQ 里确认过的期望公钥比对，并验证树头与一致性
+  verifier:
+    image: ${RD_VERIFIER_IMAGE:-d549/rd-verifier:0.1.3@sha256:9d863500af0bfcc36353a21a390f6c3a6801b05c23d1aca79dfca6b147578bc4}
+    container_name: rd-friend-verifier
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      AUDIT_URL: ${REMOTE_LOG_URL:?REMOTE_LOG_URL is required}
+      AUDIT_PUBKEY: ${REMOTE_LOG_PUBKEY:-}
+      EXPECTED_KEYS: /trust/config/expected-ids.json
+      STATUS_FILE: /data/status.json
+      VERIFY_INTERVAL: ${VERIFY_INTERVAL:-15m}
+      ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
+    volumes:
+      - witness-verify:/data
+      - ${TRUST_DIR:-./trust}:/trust:ro
+    logging: *logging
+    networks: [witness-net]
+    depends_on:
+      witness:
+        condition: service_started
