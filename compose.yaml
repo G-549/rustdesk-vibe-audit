@@ -1,0 +1,238 @@
+# RustDesk 自托管管理面 · 单文件 compose
+# 用法见 USAGE.md。所有镜像按 tag@digest 固定，升级只改这里的 digest。
+name: rustdesk
+
+x-restart: &restart unless-stopped
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+networks:
+  rd-net:
+    name: ${RD_NET:-rustdesk-net}
+
+volumes:
+  core-data:
+  api-data:
+  auth-data:
+  audit-data:
+  anchor-data:
+  witness-data:
+  verifier-data:
+  caddy-data:
+  caddy-config:
+  authelia-data:
+
+services:
+  hbbs:
+    # lejianwen/rustdesk-server + 审计钩子 + EdDSA JWT 验签
+    image: ${RD_HBBS_IMAGE:-d549/rd-hbbs:0.2.1@sha256:284c58177ff9344706598bec1ddb0d64313978b8e15a89fc91358b904867e8ab}
+    container_name: rd-hbbs
+    restart: *restart
+    mem_limit: 256m
+    entrypoint: ["/usr/bin/entrypoint.sh"]
+    command: ["hbbs", "-r", "${RELAY_SERVERS}", "-k", "_"]
+    environment:
+      TZ: Asia/Shanghai
+      MUST_LOGIN: ${MUST_LOGIN:-Y}
+      ALWAYS_USE_RELAY: ${ALWAYS_USE_RELAY:-N}
+      RUSTDESK_API_JWT_KEY: ${JWT_KEY:?JWT_KEY is required}
+      JWT_PUBKEY: ${JWT_PUBKEY:-}
+      AUDIT_URL: ${HBBS_AUDIT_URL:-http://audit:8080/v1/ingest}
+      AUDIT_TOKEN: ${AUDIT_TOKEN:-}
+      AUDIT_MODE: ${AUDIT_MODE:-degraded}
+    ports:
+      - "${BIND_IP}:21115:21115/tcp"
+      - "${BIND_IP}:21116:21116/tcp"
+      - "${BIND_IP}:21116:21116/udp"
+    volumes:
+      - core-data:/data
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      hbbr:
+        condition: service_started
+
+  hbbr:
+    image: ${RD_HBBR_IMAGE:-d549/rd-hbbs:0.2.1@sha256:284c58177ff9344706598bec1ddb0d64313978b8e15a89fc91358b904867e8ab}
+    container_name: rd-hbbr
+    restart: *restart
+    mem_limit: 256m
+    entrypoint: ["/usr/bin/entrypoint.sh"]
+    command: ["hbbr", "-k", "_"]
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "${BIND_IP}:21117:21117/tcp"
+      - "${BIND_IP}:21119:21119/tcp"
+    volumes:
+      - core-data:/data
+    logging: *logging
+    networks: [rd-net]
+
+  api:
+    # 上游 lejianwen/rustdesk-api v2.7；断言中间件尚未合入，当前走它自己的账号登录
+    image: ${RD_API_IMAGE:-lejianwen/rustdesk-api:v2.7@sha256:ed35016339d3bcadf15c7bb3ae8490af1e3950c33f58fd2261ae009b94f5de45}
+    container_name: rd-api
+    restart: *restart
+    mem_limit: 512m
+    environment:
+      TZ: Asia/Shanghai
+      RUSTDESK_API_LANG: zh-CN
+      RUSTDESK_API_RUSTDESK_ID_SERVER: ${SERVER_HOST}:21116
+      RUSTDESK_API_RUSTDESK_RELAY_SERVER: ${SERVER_HOST}:21117
+      RUSTDESK_API_RUSTDESK_API_SERVER: ${PUBLIC_API_URL}
+      RUSTDESK_API_RUSTDESK_KEY_FILE: /app/conf/data/id_ed25519.pub
+      RUSTDESK_API_JWT_KEY: ${JWT_KEY}
+      RUSTDESK_API_JWT_EXPIRE_DURATION: 168h
+      RUSTDESK_API_APP_REGISTER: "false"
+      RUSTDESK_API_APP_WEB_CLIENT: "1"
+      RUSTDESK_API_RUSTDESK_PERSONAL: "1"
+    volumes:
+      - api-data:/app/data
+      - core-data:/app/conf/data:ro
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      hbbs:
+        condition: service_started
+
+  rd-auth:
+    image: ${RD_AUTH_IMAGE:-d549/rd-auth:0.1.3@sha256:113a24177a2ffde077fa2a9451f2b259cb038895e458d451d28e9281864f6791}
+    container_name: rd-auth
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      LISTEN: 0.0.0.0:8081
+      ASSERT_TTL: 5m
+      ASSERT_SIGN_KEY_FILE: /data/assert.key
+      MEMBERS_FILE: /trust/config/members.json
+    volumes:
+      - auth-data:/data
+      - ${TRUST_DIR:-./trust}:/trust:ro
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      api:
+        condition: service_started
+
+  caddy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: rd-caddy
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      RD_PUBLIC_PORT: ${RD_PUBLIC_PORT:-8443}
+      RD_TAILNET_PORT: ${RD_TAILNET_PORT:-8444}
+      RD_DOMAIN: ${RD_DOMAIN:-localhost}
+    ports:
+      - "0.0.0.0:${RD_PUBLIC_PORT:-8443}:8443/tcp"
+      - "127.0.0.1:${RD_TAILNET_PORT:-8444}:8444/tcp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      authelia:
+        condition: service_started
+      rd-auth:
+        condition: service_started
+      api:
+        condition: service_started
+
+  authelia:
+    image: authelia/authelia@sha256:bd97cff4fcbf715b5ff1f9ae286afbe6033afce385302520b0368122d43a6f54
+    container_name: rd-authelia
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:9091:9091/tcp"
+    volumes:
+      - ./authelia:/config:ro
+      - authelia-data:/var/lib/authelia
+    logging: *logging
+    networks: [rd-net]
+
+  audit:
+    image: ${RD_AUDIT_IMAGE:-d549/rd-audit:0.1.6@sha256:c44bc554eb2ea3680412eccf1146dc54efd64903249debc173dd09e6cb9bf7f2}
+    container_name: rd-audit
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      LISTEN: 0.0.0.0:8080
+      DATA_DIR: /data
+      STH_KEY_FILE: /data/sth.key
+      LOG_ID: ${LOG_ID:-log:main}
+      INGEST_TOKEN: ${AUDIT_TOKEN:-}
+    volumes:
+      - audit-data:/data
+    logging: *logging
+    networks: [rd-net]
+
+  anchor:
+    image: ${RD_ANCHOR_IMAGE:-d549/rd-anchor:0.1.3@sha256:23ab507ec74804fdc7dc97da88b939f6178ea89638bb38df1ab3bb43838ff883}
+    container_name: rd-anchor
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      AUDIT_URL: http://audit:8080
+      LOG_ID: ${LOG_ID:-log:main}
+      ANCHOR_INTERVAL: ${ANCHOR_INTERVAL:-1h}
+      ENABLE_OTS: ${ENABLE_OTS:-false}
+      TRUST_REPO: /trust
+      HTTP_PROXY: ${ANCHOR_HTTP_PROXY:-}
+      HTTPS_PROXY: ${ANCHOR_HTTP_PROXY:-}
+    volumes:
+      - anchor-data:/data/anchor
+      - ${TRUST_DIR:-./trust}:/trust
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      audit:
+        condition: service_started
+
+  witness:
+    image: ${RD_WITNESS_IMAGE:-d549/rd-witness:0.1.6@sha256:538f1180f9219ee9abc18f98e7592e5b42986faa96986ce52b500688e0cb014b}
+    container_name: rd-witness
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      REMOTE_LOG_URL: http://audit:8080
+      REMOTE_LOG_PUBKEY: ${AUDIT_PUBKEY:-}
+      STATE_DIR: /data
+      STATEMENTS_DIR: /data/statements
+      WITNESS_KEY_FILE: /data/witness.key
+      WITNESS_INTERVAL: ${WITNESS_INTERVAL:-10m}
+    volumes:
+      - witness-data:/data
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      audit:
+        condition: service_started
+
+  verifier:
+    image: ${RD_VERIFIER_IMAGE:-d549/rd-verifier:0.1.3@sha256:9d863500af0bfcc36353a21a390f6c3a6801b05c23d1aca79dfca6b147578bc4}
+    container_name: rd-verifier
+    restart: *restart
+    environment:
+      TZ: Asia/Shanghai
+      AUDIT_URL: http://audit:8080
+      AUDIT_PUBKEY: ${AUDIT_PUBKEY:-}
+      EXPECTED_KEYS: /trust/config/expected-ids.json
+      STATUS_FILE: /data/status.json
+      VERIFY_INTERVAL: ${VERIFY_INTERVAL:-15m}
+      ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
+    volumes:
+      - verifier-data:/data
+      - ${TRUST_DIR:-./trust}:/trust:ro
+    logging: *logging
+    networks: [rd-net]
+    depends_on:
+      audit:
+        condition: service_started
